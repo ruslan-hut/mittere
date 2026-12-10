@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"mittere/entity"
@@ -85,11 +86,17 @@ func (c *Core) TriageEvent(sender *entity.Sender, eventID string, triage *entity
 	return event, nil
 }
 
+// deleteWindow is how old a message may be for Telegram to delete it: the
+// limit is 48 hours, an hour less leaves room for clock drift.
+const deleteWindow = 47 * time.Hour
+
 // RetractEvent deletes the messages of an event from every chat it reached.
 // The event is leased for the time it takes, so a retry of the same message
 // from 1C waits instead of sending it again or writing over the outcome. A
-// delivery Telegram refuses to delete stays sent with the reason in its error,
-// so a repeated call tries it again while what is gone is not touched.
+// message too old to delete is marked expired without asking Telegram, and so
+// is one Telegram refuses as not deletable. A delivery that failed otherwise
+// stays sent with the reason in its error, so a repeated call tries it again
+// while what is gone or expired is not touched.
 func (c *Core) RetractEvent(ctx context.Context, sender *entity.Sender, eventID, reason string) (*entity.Event, error) {
 	if c.repo == nil {
 		return nil, ErrNoRepository
@@ -110,13 +117,24 @@ func (c *Core) RetractEvent(ctx context.Context, sender *entity.Sender, eventID,
 	}
 	log := c.log.With(slog.String("event_id", event.EventID), slog.String("topic", event.Topic))
 
+	now := time.Now().UTC()
 	for i := range event.Deliveries {
 		delivery := &event.Deliveries[i]
 		if !delivery.IsSent() || delivery.MessageID == 0 {
 			continue
 		}
+		if delivery.SentAt != nil && now.Sub(*delivery.SentAt) > deleteWindow {
+			delivery.Status = entity.DeliveryExpired
+			delivery.Error = "retract: older than 48 hours"
+			continue
+		}
 		if err = c.transport.Delete(ctx, delivery.ChatID, delivery.MessageID); err != nil {
 			delivery.Error = "retract: " + err.Error()
+			if errors.Is(err, entity.ErrNotDeletable) {
+				delivery.Status = entity.DeliveryExpired
+				log.With(slog.String("channel", delivery.ChannelID)).Warn("message can't be deleted", sl.Err(err))
+				continue
+			}
 			log.With(slog.String("channel", delivery.ChannelID)).Error("retract failed", sl.Err(err))
 			continue
 		}
@@ -194,7 +212,7 @@ func (c *Core) ResolveTask(ctx context.Context, sender *entity.Sender, taskKey, 
 	seen := make(map[string]bool)
 	for i := range events {
 		for _, delivery := range events[i].Deliveries {
-			if delivery.Status != entity.DeliverySent && delivery.Status != entity.DeliveryRetracted {
+			if delivery.Status != entity.DeliverySent && delivery.Status != entity.DeliveryRetracted && delivery.Status != entity.DeliveryExpired {
 				continue
 			}
 			if seen[delivery.ChannelID] {

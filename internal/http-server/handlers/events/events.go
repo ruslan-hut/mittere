@@ -100,9 +100,9 @@ type retractRequest struct {
 }
 
 // Retract serves POST /events/{id}/retract: the messages of an event are
-// deleted from the chats. 200 means nothing of it is left in any chat, 207
-// that Telegram refused some of the deletions, 409 that the event is being
-// delivered or retracted by another call right now.
+// deleted from the chats. 200 means nothing of it is left that could still be
+// deleted, 207 that some deletion failed and a repeat may finish it, 409 that
+// the event is being delivered or retracted by another call right now.
 func Retract(logger *slog.Logger, handler Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var request retractRequest

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"mittere/entity"
 	"mittere/internal/lib/memrepo"
 	"testing"
@@ -185,7 +186,7 @@ func TestResolveTaskFinishesRefusedRetraction(t *testing.T) {
 	repo := memrepo.New()
 	repo.Events["e1"] = triaged("e1", "T1", 1, 2)
 	transport := memrepo.NewTransport()
-	transport.DeleteFailFor[2] = errors.New("message can't be deleted")
+	transport.DeleteFailFor[2] = errors.New("connection reset by peer")
 	c := testCore(repo, transport)
 	ctx := context.Background()
 
@@ -232,5 +233,101 @@ func TestResolveTaskAfterManualRetract(t *testing.T) {
 	stored := repo.Events["e1"]
 	if transport.DeletedCount() != 0 || stored.Retraction.Reason != "duplicate" || stored.Resolution == nil {
 		t.Errorf("stored = %+v, deleted %d", stored, transport.DeletedCount())
+	}
+}
+
+// TestResolveTaskExpired covers alerts Telegram will not delete any more: one
+// older than 48 hours is not even tried, one Telegram refuses as not deletable
+// is given up, and either way the task is complete. A network failure is not
+// final and leaves the task to a repeat.
+func TestResolveTaskExpired(t *testing.T) {
+	old := time.Now().UTC().Add(-49 * time.Hour)
+	recent := time.Now().UTC().Add(-time.Hour)
+	tooOld := fmt.Errorf("%w: Bad Request: message can't be deleted", entity.ErrNotDeletable)
+	tests := []struct {
+		name        string
+		sentAt      *time.Time
+		deleteErr   error
+		wantStatus  string
+		wantDeleted int
+		wantDone    bool
+	}{
+		{"older than 48 hours", &old, nil, entity.DeliveryExpired, 0, true},
+		{"older than 48 hours, Telegram is not asked", &old, errors.New("must not be called"), entity.DeliveryExpired, 0, true},
+		{"refused as not deletable", &recent, tooOld, entity.DeliveryExpired, 0, true},
+		{"refused without a send time", nil, tooOld, entity.DeliveryExpired, 0, true},
+		{"network failure", &recent, errors.New("connection reset by peer"), entity.DeliverySent, 0, false},
+		{"recent", &recent, nil, entity.DeliveryRetracted, 1, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := memrepo.New()
+			event := triaged("e1", "T1", 1)
+			event.Deliveries[0].SentAt = tt.sentAt
+			repo.Events["e1"] = event
+			transport := memrepo.NewTransport()
+			if tt.deleteErr != nil {
+				transport.DeleteFailFor[1] = tt.deleteErr
+			}
+			c := testCore(repo, transport)
+			ctx := context.Background()
+
+			outcome, err := c.ResolveTask(ctx, agent("rior.eventlog"), "T1", "", "fixed")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if outcome.IsComplete() != tt.wantDone {
+				t.Errorf("complete = %v, want %v", outcome.IsComplete(), tt.wantDone)
+			}
+			if got := transport.SentTo(); len(got) != 1 || got[0] != 1 {
+				t.Errorf("outcome sent to %v, want the chat of the alert", got)
+			}
+			stored := repo.Events["e1"]
+			if stored.Deliveries[0].Status != tt.wantStatus {
+				t.Errorf("delivery status = %s, want %s", stored.Deliveries[0].Status, tt.wantStatus)
+			}
+			if transport.DeletedCount() != tt.wantDeleted {
+				t.Errorf("deleted %d, want %d", transport.DeletedCount(), tt.wantDeleted)
+			}
+			if !tt.wantDone {
+				return
+			}
+
+			// a repeat neither sends nor deletes and stays complete
+			delete(transport.DeleteFailFor, 1)
+			outcome, err = c.ResolveTask(ctx, agent("rior.eventlog"), "T1", "", "fixed")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !outcome.IsComplete() || len(transport.Messages) != 1 || transport.DeletedCount() != tt.wantDeleted {
+				t.Errorf("repeat: complete = %v, sent %d, deleted %d", outcome.IsComplete(), len(transport.Messages), transport.DeletedCount())
+			}
+			if repo.Events["e1"].Deliveries[0].Status != tt.wantStatus {
+				t.Errorf("repeat changed the delivery to %s", repo.Events["e1"].Deliveries[0].Status)
+			}
+		})
+	}
+}
+
+// TestResolveTaskReachesExpiredChat checks that a chat whose alert has expired
+// still gets the outcome of a later resolve.
+func TestResolveTaskReachesExpiredChat(t *testing.T) {
+	repo := memrepo.New()
+	event := triaged("e1", "T1", 1, 2)
+	event.Deliveries[1].Status = entity.DeliveryExpired
+	event.Retraction = &entity.Retraction{Reason: "duplicate", By: "hermes"}
+	repo.Events["e1"] = event
+	transport := memrepo.NewTransport()
+	c := testCore(repo, transport)
+
+	outcome, err := c.ResolveTask(context.Background(), agent("rior.eventlog"), "T1", "", "fixed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !outcome.IsComplete() {
+		t.Errorf("outcome is not complete: %+v", outcome)
+	}
+	if got := transport.SentTo(); len(got) != 2 {
+		t.Errorf("outcome sent to %v, want chats 1 and 2", got)
 	}
 }

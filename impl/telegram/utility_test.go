@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"errors"
 	"testing"
 
 	"mittere/entity"
@@ -97,6 +98,33 @@ func TestFormat(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := b.Format(&tt.msg); got != tt.want {
 				t.Errorf("Format() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDeleteError(t *testing.T) {
+	tests := []struct {
+		name         string
+		err          error
+		wantNil      bool
+		notDeletable bool
+	}{
+		{"deleted", nil, true, false},
+		{"already gone", errors.New("bad request, Bad Request: message to delete not found"), true, false},
+		{"too old", errors.New("bad request, Bad Request: message can't be deleted"), false, true},
+		{"too old for everyone", errors.New("bad request, Bad Request: message can't be deleted for everyone"), false, true},
+		{"network", errors.New(`Post "https://api.telegram.org/deleteMessage": connection reset by peer`), false, false},
+		{"server error", errors.New("internal server error"), false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := deleteError(tt.err)
+			if (got == nil) != tt.wantNil {
+				t.Fatalf("deleteError() = %v, want nil %v", got, tt.wantNil)
+			}
+			if errors.Is(got, entity.ErrNotDeletable) != tt.notDeletable {
+				t.Errorf("deleteError() = %v, not deletable = %v, want %v", got, errors.Is(got, entity.ErrNotDeletable), tt.notDeletable)
 			}
 		})
 	}

@@ -128,3 +128,58 @@ func TestEventResolutionLease(t *testing.T) {
 		t.Errorf("stored = %+v, %v", stored, err)
 	}
 }
+
+// TestResolveExpiredOverMongo checks that an alert older than 48 hours is
+// stored as expired without asking Telegram, the task comes out complete and a
+// repeat neither sends nor deletes.
+func TestResolveExpiredOverMongo(t *testing.T) {
+	db := testDB(t)
+	prepare(t, db)
+
+	old := time.Now().UTC().Truncate(time.Millisecond).Add(-49 * time.Hour)
+	recent := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Hour)
+	event := entity.Event{EventID: "x1", Topic: "rior.eventlog", CreatedAt: old, Status: entity.EventDelivered,
+		Deliveries: []entity.Delivery{
+			{ChannelID: "-1001", ChatID: -1001, Status: entity.DeliverySent, MessageID: 10, SentAt: &old},
+			{ChannelID: "-1002", ChatID: -1002, Status: entity.DeliverySent, MessageID: 20, SentAt: &recent},
+		}}
+	if err := db.SaveEvent(&event); err != nil {
+		t.Fatalf("SaveEvent() error = %v", err)
+	}
+	triage := &entity.Triage{Verdict: entity.VerdictTask, TaskKey: "T1", By: "hermes", At: time.Now().UTC()}
+	if err := db.SetEventTriage("x1", triage); err != nil {
+		t.Fatalf("SetEventTriage() error = %v", err)
+	}
+
+	transport := memrepo.NewTransport()
+	handler := core.New(db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler.SetTransport(transport)
+	agent := &entity.Sender{Username: "hermes", Scope: entity.ScopeAgent, State: entity.StateActive, AllowedTopics: []string{"rior.eventlog"}}
+
+	for call := 1; call <= 2; call++ {
+		outcome, err := handler.ResolveTask(context.Background(), agent, "T1", "", "fixed in 1C")
+		if err != nil {
+			t.Fatalf("call %d: ResolveTask() error = %v", call, err)
+		}
+		if !outcome.IsComplete() {
+			t.Fatalf("call %d: outcome is not complete: %+v", call, outcome)
+		}
+		if len(transport.Messages) != 2 || transport.DeletedCount() != 1 {
+			t.Errorf("call %d: sent %d, deleted %d, want 2 and 1", call, len(transport.Messages), transport.DeletedCount())
+		}
+	}
+
+	stored, err := db.GetEvent("x1")
+	if err != nil || stored == nil {
+		t.Fatalf("GetEvent() = %v, %v", stored, err)
+	}
+	if got := stored.Deliveries[0].Status; got != entity.DeliveryExpired {
+		t.Errorf("old delivery = %s, want expired", got)
+	}
+	if got := stored.Deliveries[1].Status; got != entity.DeliveryRetracted {
+		t.Errorf("recent delivery = %s, want retracted", got)
+	}
+	if stored.Resolution == nil || stored.Retraction == nil {
+		t.Errorf("resolution = %+v, retraction = %+v", stored.Resolution, stored.Retraction)
+	}
+}

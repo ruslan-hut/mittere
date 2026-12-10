@@ -17,4 +17,7 @@ var (
 	// ErrInvalid means the request itself is wrong: an unknown value or a
 	// missing field the operation cannot do without.
 	ErrInvalid = errors.New("invalid request")
+	// ErrNotDeletable means the transport will never delete the message, such
+	// as one Telegram holds too old to delete; a repeat would not help.
+	ErrNotDeletable = errors.New("message can't be deleted")
 )

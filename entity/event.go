@@ -13,6 +13,10 @@ const (
 	DeliveryFailed  = "failed"
 	// DeliveryRetracted is a sent message deleted from the chat afterwards.
 	DeliveryRetracted = "retracted"
+	// DeliveryExpired is a sent message that can no longer be deleted:
+	// Telegram refuses to delete messages older than 48 hours. It is final, so
+	// a repeated retract does not try it again.
+	DeliveryExpired = "expired"
 )
 
 // Triage verdicts an agent gives an event.

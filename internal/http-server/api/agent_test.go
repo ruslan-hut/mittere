@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"mittere/entity"
 	"mittere/internal/lib/memrepo"
 	"net/http"
@@ -169,7 +170,8 @@ func withTriage(event entity.Event) entity.Event {
 }
 
 // TestRetractAnswer checks the status of a retraction: 207 while Telegram
-// refused to delete some message, 200 once nothing is left in any chat.
+// could not delete some message for a reason a repeat may fix, 200 once
+// nothing is left in any chat.
 func TestRetractAnswer(t *testing.T) {
 	repo := agentRepo()
 	repo.Events["two"] = entity.Event{EventID: "two", Topic: "rior.eventlog", Status: entity.EventDelivered,
@@ -178,7 +180,7 @@ func TestRetractAnswer(t *testing.T) {
 			{ChannelID: "333", ChatID: 333, Status: entity.DeliverySent, MessageID: 2},
 		}}
 	transport := memrepo.NewTransport()
-	transport.DeleteFailFor[333] = errString("Bad Request: message can't be deleted")
+	transport.DeleteFailFor[333] = errString("Post \"https://api.telegram.org/deleteMessage\": connection reset by peer")
 	router := testServer(repo, transport)
 
 	recorder := post(t, router, "/events/two/retract", agentToken, map[string]interface{}{"reason": "noise"})
@@ -192,6 +194,37 @@ func TestRetractAnswer(t *testing.T) {
 	}
 	if transport.DeletedCount() != 2 {
 		t.Errorf("deleted %d messages, want each one once", transport.DeletedCount())
+	}
+}
+
+// TestRetractExpired checks that a message Telegram will not delete any more
+// does not hold the retraction at 207: it is marked expired and the answer is
+// 200 at once.
+func TestRetractExpired(t *testing.T) {
+	old := time.Now().UTC().Add(-49 * time.Hour)
+	repo := agentRepo()
+	repo.Events["three"] = entity.Event{EventID: "three", Topic: "rior.eventlog", Status: entity.EventDelivered,
+		CreatedAt: old, Deliveries: []entity.Delivery{
+			{ChannelID: "111", ChatID: 111, Status: entity.DeliverySent, MessageID: 1},
+			{ChannelID: "333", ChatID: 333, Status: entity.DeliverySent, MessageID: 2},
+			{ChannelID: "444", ChatID: 444, Status: entity.DeliverySent, MessageID: 3, SentAt: &old},
+		}}
+	transport := memrepo.NewTransport()
+	transport.DeleteFailFor[333] = fmt.Errorf("%w: Bad Request: message can't be deleted", entity.ErrNotDeletable)
+	router := testServer(repo, transport)
+
+	recorder := post(t, router, "/events/three/retract", agentToken, map[string]interface{}{"reason": "noise"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (%s)", recorder.Code, http.StatusOK, recorder.Body.String())
+	}
+	want := []string{entity.DeliveryRetracted, entity.DeliveryExpired, entity.DeliveryExpired}
+	for i, delivery := range repo.Events["three"].Deliveries {
+		if delivery.Status != want[i] {
+			t.Errorf("delivery to %d = %s, want %s", delivery.ChatID, delivery.Status, want[i])
+		}
+	}
+	if transport.DeletedCount() != 1 {
+		t.Errorf("deleted %d messages, want only the one in chat 111", transport.DeletedCount())
 	}
 }
 

@@ -216,15 +216,28 @@ func (b *TgBot) send(ctx context.Context, chatID int64, threadID int, text strin
 }
 
 // Delete removes a message the bot sent. A message that is already gone counts
-// as deleted. Telegram refuses messages older than 48 hours and chats where the
-// bot has no right to delete messages; that refusal is returned as the error.
+// as deleted. Telegram refuses messages older than 48 hours with "message
+// can't be deleted"; that refusal is final and wraps entity.ErrNotDeletable.
+// Any other error, such as a network failure, may pass on a repeat.
 func (b *TgBot) Delete(ctx context.Context, chatID int64, messageID int) error {
 	if err := b.limit.wait(ctx, chatID); err != nil {
 		return err
 	}
 	_, err := b.bot.DeleteMessage(ctx, &bot.DeleteMessageParams{ChatID: chatID, MessageID: messageID})
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "message to delete not found") {
+	return deleteError(err)
+}
+
+// deleteError sorts the answer Telegram gave to a deletion.
+func deleteError(err error) error {
+	if err == nil {
 		return nil
+	}
+	text := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(text, "message to delete not found"):
+		return nil
+	case strings.Contains(text, "message can't be deleted"):
+		return fmt.Errorf("%w: %v", entity.ErrNotDeletable, err)
 	}
 	return err
 }
