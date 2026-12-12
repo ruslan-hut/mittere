@@ -153,7 +153,7 @@ func statusForError(err error) int {
 
 func messageForError(err error) string {
 	switch {
-	case errors.Is(err, core.ErrUnknownTopic):
+	case errors.Is(err, core.ErrUnknownTopic), errors.Is(err, core.ErrInvalid):
 		return err.Error()
 	case errors.Is(err, core.ErrForbidden):
 		return "Topic is not allowed for this token"

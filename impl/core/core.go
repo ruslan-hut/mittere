@@ -19,6 +19,7 @@ var (
 	ErrNotFound     = entity.ErrNotFound
 	ErrConflict     = entity.ErrConflict
 	ErrInProgress   = entity.ErrInProgress
+	ErrInvalid      = entity.ErrInvalid
 )
 
 // Repository is the data access the service needs.

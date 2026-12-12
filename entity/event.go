@@ -1,6 +1,7 @@
 package entity
 
 import (
+	"encoding/json"
 	"mittere/internal/lib/validate"
 	"net/http"
 	"time"
@@ -35,6 +36,11 @@ const (
 	EventNoRecipients = "no_recipients"
 )
 
+// Kinds of messages whose text the service builds from their data.
+const (
+	KindMarketingShipments = "marketing_shipments"
+)
+
 // Message is an incoming publication request.
 type Message struct {
 	Topic    string      `json:"topic,omitempty" bson:"topic"`
@@ -43,6 +49,11 @@ type Message struct {
 	Text     string      `json:"text,omitempty" bson:"text"`
 	Payload  interface{} `json:"payload,omitempty" bson:"payload"`
 	DedupKey string      `json:"dedup_key,omitempty" bson:"dedup_key"`
+
+	// Kind names the template that builds the text from Data. Type cannot: it
+	// is a title people read, not a stable code.
+	Kind string          `json:"kind,omitempty" bson:"-"`
+	Data json.RawMessage `json:"data,omitempty" bson:"-"`
 
 	// Resolves is the task key whose outcome this message reports, set by
 	// POST /events/resolve only.
@@ -75,16 +86,20 @@ func (d *Delivery) IsSent() bool {
 
 // Event is the journal record of one published message and its deliveries.
 type Event struct {
-	EventID   string      `json:"event_id" bson:"event_id"`
-	Topic     string      `json:"topic" bson:"topic"`
-	Type      string      `json:"type,omitempty" bson:"type"`
-	Subject   string      `json:"subject,omitempty" bson:"subject"`
-	Text      string      `json:"text,omitempty" bson:"text"`
-	Payload   interface{} `json:"payload,omitempty" bson:"payload"`
-	Sender    string      `json:"sender,omitempty" bson:"sender"`
-	DedupKey  string      `json:"dedup_key,omitempty" bson:"dedup_key,omitempty"`
-	Status    string      `json:"status" bson:"status"`
-	CreatedAt time.Time   `json:"created_at" bson:"created_at"`
+	EventID string      `json:"event_id" bson:"event_id"`
+	Topic   string      `json:"topic" bson:"topic"`
+	Type    string      `json:"type,omitempty" bson:"type"`
+	Subject string      `json:"subject,omitempty" bson:"subject"`
+	Text    string      `json:"text,omitempty" bson:"text"`
+	Payload interface{} `json:"payload,omitempty" bson:"payload"`
+	// Kind and Data are set when the text was built from data. Data is a map,
+	// not interface{}, so it is read back from MongoDB as an object.
+	Kind      string                 `json:"kind,omitempty" bson:"kind,omitempty"`
+	Data      map[string]interface{} `json:"data,omitempty" bson:"data,omitempty"`
+	Sender    string                 `json:"sender,omitempty" bson:"sender"`
+	DedupKey  string                 `json:"dedup_key,omitempty" bson:"dedup_key,omitempty"`
+	Status    string                 `json:"status" bson:"status"`
+	CreatedAt time.Time              `json:"created_at" bson:"created_at"`
 	// LeaseUntil holds the claim of the call that is delivering this event;
 	// while it is in the future no other call may send the same dedup key.
 	LeaseUntil *time.Time  `json:"-" bson:"lease_until,omitempty"`

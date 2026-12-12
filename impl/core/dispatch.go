@@ -38,6 +38,13 @@ func (c *Core) Publish(ctx context.Context, msg *entity.Message, sender *entity.
 		return nil, fmt.Errorf("%w: %s", ErrUnknownTopic, topic)
 	}
 
+	// the text is built before the journal record, so the journal holds what
+	// was sent
+	msg, err = compose(msg, topic)
+	if err != nil {
+		return nil, err
+	}
+
 	recipients, err := c.recipients(msg, topic)
 	if err != nil {
 		return nil, err
@@ -146,6 +153,10 @@ func (c *Core) prepareEvent(msg *entity.Message, topic string, sender *entity.Se
 		}
 	}
 
+	data, err := journalData(msg)
+	if err != nil {
+		return nil, false, err
+	}
 	event := &entity.Event{
 		EventID:   newID(),
 		Topic:     topic,
@@ -153,6 +164,8 @@ func (c *Core) prepareEvent(msg *entity.Message, topic string, sender *entity.Se
 		Subject:   msg.Subject,
 		Text:      msg.Text,
 		Payload:   msg.Payload,
+		Kind:      msg.Kind,
+		Data:      data,
 		DedupKey:  msg.DedupKey,
 		Resolves:  msg.Resolves,
 		CreatedAt: time.Now().UTC(),

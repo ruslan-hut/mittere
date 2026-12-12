@@ -1,0 +1,183 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"mittere/entity"
+	"mittere/impl/telegram"
+	"mittere/internal/lib/memrepo"
+	"strings"
+	"testing"
+)
+
+const oneDocument = `[{"number":"0000032244","date":"2026-12-09","status":""}]`
+
+func shipments(customer string, daysLeft int, documents string) string {
+	return fmt.Sprintf(`{"warehouse":"DARK B2B","customer":%q,"deadline":"2026-12-16","days_left":%d,"documents":%s}`,
+		customer, daysLeft, documents)
+}
+
+func TestComposeMarketingShipments(t *testing.T) {
+	const fourDays = "До крайньої дати відвантаження маркетингової відправки — 4 дн. (16.12.2026)\n"
+	tests := []struct {
+		name string
+		data string
+		want string
+	}{
+		{
+			name: "four days, one document without a status",
+			data: shipments("ФОП Приклад", 4, oneDocument),
+			want: fourDays + "Контрагент: ФОП Приклад\nСклад: DARK B2B\nНакладні:\n" +
+				"• № 0000032244 від 09.12.2026 — статус не вказано",
+		},
+		{
+			name: "last day",
+			data: shipments("ФОП Приклад", 0, oneDocument),
+			want: "Сьогодні крайня дата відвантаження маркетингової відправки (16.12.2026)\n" +
+				"Контрагент: ФОП Приклад\nСклад: DARK B2B\nНакладні:\n" +
+				"• № 0000032244 від 09.12.2026 — статус не вказано",
+		},
+		{
+			name: "several documents keep their order and own status",
+			data: shipments("ФОП Приклад", 4, `[{"number":"0000032437","date":"2026-12-11","status":"Зібрано"},
+				{"number":"0000032244","date":"2026-12-09"},{"number":"3","date":"2026-12-10","status":" * "}]`),
+			want: fourDays + "Контрагент: ФОП Приклад\nСклад: DARK B2B\nНакладні:\n" +
+				"• № 0000032437 від 11.12.2026 — статус: Зібрано\n" +
+				"• № 0000032244 від 09.12.2026 — статус не вказано\n" +
+				"• № 3 від 10.12.2026 — статус не вказано",
+		},
+		{
+			name: "asterisks and line breaks are taken out of values",
+			data: shipments("ФОП *Зірка\n* Схід", 4, `[{"number":"*1*","date":"2026-12-09","status":"в*роботі"}]`),
+			want: fourDays + "Контрагент: ФОП Зірка Схід\nСклад: DARK B2B\nНакладні:\n" +
+				"• № 1 від 09.12.2026 — статус: вроботі",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := &entity.Message{Type: "t", Kind: entity.KindMarketingShipments, Data: json.RawMessage(tt.data),
+				Text: "ignored", Payload: "ignored"}
+			got, err := compose(msg, "ops")
+			if err != nil {
+				t.Fatalf("compose() error = %v", err)
+			}
+			if got.Text != tt.want {
+				t.Errorf("text = %q, want %q", got.Text, tt.want)
+			}
+			if got.Payload != nil {
+				t.Errorf("payload = %v, want none", got.Payload)
+			}
+			if msg.Text != "ignored" {
+				t.Errorf("the message of the caller was changed: %q", msg.Text)
+			}
+		})
+	}
+}
+
+func TestComposeFitsTelegramLimit(t *testing.T) {
+	tests := []struct {
+		name      string
+		documents int
+		typeLen   int
+		customer  string
+		shortened bool
+	}{
+		{"short list", 10, 20, "ФОП Приклад", false},
+		{"long list", 500, 20, "ФОП Приклад", true},
+		{"long header leaves less room", 60, 2000, "ФОП Приклад", true},
+		{"long name of characters outside the BMP", 500, 20, strings.Repeat("😀", 5000), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			documents := make([]string, tt.documents)
+			for i := range documents {
+				documents[i] = fmt.Sprintf(`{"number":"%010d","date":"2026-12-09","status":"Зібрано"}`, i)
+			}
+			msg := &entity.Message{Type: strings.Repeat("т", tt.typeLen), Kind: entity.KindMarketingShipments,
+				Data: json.RawMessage(shipments(tt.customer, 4, "["+strings.Join(documents, ",")+"]"))}
+			got, err := compose(msg, "marketing.shipments")
+			if err != nil {
+				t.Fatalf("compose() error = %v", err)
+			}
+			got.Topic = "marketing.shipments"
+			rendered := strings.ReplaceAll((&telegram.TgBot{}).Format(got), `\`, "")
+			if n := textLength(rendered); n > maxMessageLength {
+				t.Errorf("rendered length = %d, want at most %d", n, maxMessageLength)
+			}
+
+			shown := strings.Count(got.Text, "• №")
+			rest := fmt.Sprintf("\n… ще %d", tt.documents-shown)
+			if strings.HasSuffix(got.Text, rest) != tt.shortened {
+				t.Errorf("shortened = %v, want %v (%d shown)", !tt.shortened, tt.shortened, shown)
+			}
+			if shown == 0 || (!tt.shortened && shown != tt.documents) {
+				t.Errorf("shown %d of %d documents", shown, tt.documents)
+			}
+		})
+	}
+}
+
+func TestComposeRefuses(t *testing.T) {
+	valid := shipments("ФОП", 4, oneDocument)
+	replace := func(old, new string) string { return strings.Replace(valid, old, new, 1) }
+	tests := []struct {
+		name string
+		kind string
+		data string
+		want string
+	}{
+		{"unknown kind", "nope", valid, `unknown kind "nope"`},
+		{"kind without data", entity.KindMarketingShipments, "", "needs data"},
+		{"null data", entity.KindMarketingShipments, "null", "needs data"},
+		{"data without kind", "", valid, "data needs a kind"},
+		{"data is a string", entity.KindMarketingShipments, `"x"`, "data must be an object"},
+		{"data is a list", entity.KindMarketingShipments, `[]`, "data must be an object"},
+		{"no customer", entity.KindMarketingShipments, replace(`"ФОП"`, `" "`), "data.customer is required"},
+		{"no warehouse", entity.KindMarketingShipments, replace(`"warehouse"`, `"store"`), "data.warehouse is required"},
+		{"no deadline", entity.KindMarketingShipments, replace(`"deadline"`, `"until"`), "data.deadline is required"},
+		{"deadline with time", entity.KindMarketingShipments, replace("2026-12-16", "2026-12-16T00:00:00"), "data.deadline must be"},
+		{"no days left", entity.KindMarketingShipments, replace(`"days_left"`, `"days"`), "data.days_left is required"},
+		{"negative days left", entity.KindMarketingShipments, replace(`:4`, `:-1`), "data.days_left must not be negative"},
+		{"days left is a string", entity.KindMarketingShipments, replace(`:4`, `:"4"`), "data.days_left has a wrong type"},
+		{"fractional days left", entity.KindMarketingShipments, replace(`:4`, `:4.5`), "data.days_left has a wrong type"},
+		{"no documents", entity.KindMarketingShipments, shipments("ФОП", 4, `[]`), "data.documents must not be empty"},
+		{"document without a number", entity.KindMarketingShipments, replace("0000032244", ""), "data.documents[0].number is required"},
+		{"document with a wrong date", entity.KindMarketingShipments, replace("2026-12-09", "09.12.2026"), "data.documents[0].date must be"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := compose(&entity.Message{Type: "t", Kind: tt.kind, Data: json.RawMessage(tt.data)}, "ops")
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("compose() error = %v, want ErrInvalid", err)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want it to contain %q", err, tt.want)
+			}
+		})
+	}
+
+	t.Run("header leaves no room", func(t *testing.T) {
+		msg := &entity.Message{Type: strings.Repeat("т", 4000), Kind: entity.KindMarketingShipments, Data: json.RawMessage(valid)}
+		if _, err := compose(msg, "ops"); !errors.Is(err, ErrInvalid) {
+			t.Errorf("compose() error = %v, want ErrInvalid", err)
+		}
+	})
+}
+
+func TestPublishWithoutKindIsUnchanged(t *testing.T) {
+	repo := memrepo.New().WithTopic("ops", 111)
+	transport := memrepo.NewTransport()
+	msg := &entity.Message{Topic: "ops", Type: "alert", Text: "*як є*", Payload: "p"}
+	event, err := testCore(repo, transport).Publish(context.Background(), msg, nil)
+	if err != nil {
+		t.Fatalf("Publish() error = %v", err)
+	}
+	if event.Text != "*як є*" || event.Payload != "p" || event.Kind != "" || event.Data != nil {
+		t.Errorf("event = %+v, want the text and payload as sent", event)
+	}
+	if got := transport.Messages[0].Text; got != "alert: *як є*" {
+		t.Errorf("sent %q", got)
+	}
+}
