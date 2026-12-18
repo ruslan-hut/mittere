@@ -41,6 +41,8 @@ const (
 	KindMarketingShipments = "marketing_shipments"
 	KindTTNFiscalization   = "ttn_fiscalization"
 	KindReserveCancels     = "reserve_cancellations"
+	KindEventLog           = "event_log"
+	KindSiteExchangeError  = "site_exchange_error"
 )
 
 // Message is an incoming publication request.

@@ -275,3 +275,160 @@ func TestComposeListKindsRefuse(t *testing.T) {
 		})
 	}
 }
+
+func TestComposeEventLog(t *testing.T) {
+	const record = `{"date":"2026-12-18T13:05:32","level":"error","event":"Помилка виконання","user":"Руслан",` +
+		`"source":"Довідник. Сайти: Cherry Pick","comment":"Метод не виявлено\n{ОбщийМодуль.X(296)}"%s}`
+	tests := []struct {
+		name string
+		data string
+		want string
+	}{
+		{
+			name: "error with user and source",
+			data: fmt.Sprintf(record, ""),
+			want: "18.12.2026 13:05:32\nРівень: Помилка\nПодія: Помилка виконання\nКористувач: Руслан\nОб'єкт: Довідник. Сайти: Cherry Pick",
+		},
+		{
+			name: "repeated issue",
+			data: fmt.Sprintf(record, `,"repeats":{"count":5,"hours":24}`),
+			want: "18.12.2026 13:05:32\nРівень: Помилка\nПодія: Помилка виконання\nКористувач: Руслан\n" +
+				"Об'єкт: Довідник. Сайти: Cherry Pick\nПовторюється: 5 раз за 24 год",
+		},
+		{
+			name: "warning without user and source",
+			data: `{"date":"2026-12-18T13:05:32","level":"warning","event":"Site","comment":"x"}`,
+			want: "18.12.2026 13:05:32\nРівень: Попередження\nПодія: Site",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := compose(&entity.Message{Type: "t", Kind: entity.KindEventLog, Data: json.RawMessage(tt.data), Payload: "ignored"}, "ops")
+			if err != nil {
+				t.Fatalf("compose() error = %v", err)
+			}
+			if got.Text != tt.want {
+				t.Errorf("text = %q, want %q", got.Text, tt.want)
+			}
+		})
+	}
+
+	t.Run("comment goes out as details with its line breaks", func(t *testing.T) {
+		got, err := compose(&entity.Message{Type: "t", Kind: entity.KindEventLog, Data: json.RawMessage(fmt.Sprintf(record, ""))}, "ops")
+		if err != nil {
+			t.Fatalf("compose() error = %v", err)
+		}
+		if got.Payload != "Метод не виявлено\n{ОбщийМодуль.X(296)}" {
+			t.Errorf("payload = %q", got.Payload)
+		}
+	})
+
+	t.Run("no comment, no details", func(t *testing.T) {
+		got, err := compose(&entity.Message{Type: "t", Kind: entity.KindEventLog,
+			Data: json.RawMessage(`{"date":"2026-12-18T13:05:32","level":"error","event":"e","comment":"  "}`)}, "ops")
+		if err != nil {
+			t.Fatalf("compose() error = %v", err)
+		}
+		if got.Payload != nil {
+			t.Errorf("payload = %q, want none", got.Payload)
+		}
+	})
+}
+
+func TestComposeSiteExchangeError(t *testing.T) {
+	tests := []struct {
+		name    string
+		data    string
+		want    string
+		details string
+	}{
+		{
+			name: "all fields",
+			data: `{"site":"Cherry Pick","driver":"Site_CherryPick","action":"DOWNLOAD","code":"ERROR","operation":"order_load",` +
+				`"event_key":"UA-1798","target":"Видаткова накладна 0000032244","external_id":"1798","details":"HTTP 400\nbad"}`,
+			want: "Сайт: Cherry Pick (Site_CherryPick)\nДія: DOWNLOAD, код: ERROR\nОперація: order_load UA-1798\n" +
+				"Об'єкт: Видаткова накладна 0000032244\nЗовнішній ID: 1798",
+			details: "HTTP 400\nbad",
+		},
+		{
+			name: "required fields only",
+			data: `{"site":"B2B Україна","action":"DIFF_UPLOAD","code":"FATAL","operation":"session"}`,
+			want: "Сайт: B2B Україна\nДія: DIFF_UPLOAD, код: FATAL\nОперація: session",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := compose(&entity.Message{Type: "t", Kind: entity.KindSiteExchangeError, Data: json.RawMessage(tt.data)}, "ops")
+			if err != nil {
+				t.Fatalf("compose() error = %v", err)
+			}
+			if got.Text != tt.want {
+				t.Errorf("text = %q, want %q", got.Text, tt.want)
+			}
+			details, _ := got.Payload.(string)
+			if details != tt.details {
+				t.Errorf("details = %q, want %q", details, tt.details)
+			}
+		})
+	}
+}
+
+func TestComposeDetailsFitTelegramLimit(t *testing.T) {
+	tests := []struct {
+		name    string
+		comment string
+		cut     bool
+	}{
+		{"short comment", "стек\nрядок 2", false},
+		{"long comment", strings.Repeat("рядок стеку викликів\n", 400), true},
+		{"long comment outside the BMP", strings.Repeat("😀", 5000), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, _ := json.Marshal(map[string]string{"date": "2026-12-18T13:05:32", "level": "error", "event": "e", "comment": tt.comment})
+			got, err := compose(&entity.Message{Type: "Журнал", Kind: entity.KindEventLog, Data: data}, "ops")
+			if err != nil {
+				t.Fatalf("compose() error = %v", err)
+			}
+			got.Topic = "ops"
+			rendered := strings.ReplaceAll((&telegram.TgBot{}).Format(got), `\`, "")
+			if n := textLength(rendered); n > maxMessageLength {
+				t.Errorf("rendered length = %d, want at most %d", n, maxMessageLength)
+			}
+			details, _ := got.Payload.(string)
+			if strings.HasSuffix(details, "…") != tt.cut {
+				t.Errorf("cut = %v, want %v", !tt.cut, tt.cut)
+			}
+		})
+	}
+}
+
+func TestComposeDetailedKindsRefuse(t *testing.T) {
+	tests := []struct {
+		name string
+		kind string
+		data string
+		want string
+	}{
+		{"event without date", entity.KindEventLog, `{"level":"error","event":"e"}`, "data.date is required"},
+		{"event date without time", entity.KindEventLog, `{"date":"2026-12-18","level":"error","event":"e"}`, "data.date must be"},
+		{"event unknown level", entity.KindEventLog, `{"date":"2026-12-18T13:05:32","level":"info","event":"e"}`, "data.level must be"},
+		{"event without name", entity.KindEventLog, `{"date":"2026-12-18T13:05:32","level":"error"}`, "data.event is required"},
+		{"event zero repeats", entity.KindEventLog, `{"date":"2026-12-18T13:05:32","level":"error","event":"e","repeats":{"count":0,"hours":24}}`, "must be positive"},
+		{"exchange without site", entity.KindSiteExchangeError, `{"action":"A","code":"ERROR","operation":"o"}`, "data.site is required"},
+		{"exchange without action", entity.KindSiteExchangeError, `{"site":"s","code":"ERROR","operation":"o"}`, "data.action is required"},
+		{"exchange without code", entity.KindSiteExchangeError, `{"site":"s","action":"A","operation":"o"}`, "data.code is required"},
+		{"exchange without operation", entity.KindSiteExchangeError, `{"site":"s","action":"A","code":"ERROR"}`, "data.operation is required"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := compose(&entity.Message{Type: "t", Kind: tt.kind, Data: json.RawMessage(tt.data)}, "ops")
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("compose() error = %v, want ErrInvalid", err)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want it to contain %q", err, tt.want)
+			}
+		})
+	}
+}

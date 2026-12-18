@@ -21,16 +21,36 @@ const (
 	// maxValueLength caps one value of the data, in characters, so a single
 	// runaway name cannot push the rest out of the message.
 	maxValueLength = 200
+	// codeBlockReserve covers the fences and line breaks of the code block the
+	// transport puts the payload into.
+	codeBlockReserve = 10
+	// minDetailsLength is the shortest piece of details worth showing.
+	minDetailsLength = 40
 )
 
 // template builds the text of one kind of message from its data. The text must
 // fit into limit UTF-16 code units.
 type template func(data json.RawMessage, limit int) (string, error)
 
-var templates = map[string]template{
-	entity.KindMarketingShipments: marketingShipments,
-	entity.KindTTNFiscalization:   ttnFiscalization,
-	entity.KindReserveCancels:     reserveCancellations,
+// detailedTemplate builds the text and the details of a message: the details go
+// out as the payload, a code block under the text, kept as sent (line breaks
+// included) and cut only to fit the message.
+type detailedTemplate func(data json.RawMessage, limit int) (text, details string, err error)
+
+var templates = map[string]detailedTemplate{
+	entity.KindMarketingShipments: plain(marketingShipments),
+	entity.KindTTNFiscalization:   plain(ttnFiscalization),
+	entity.KindReserveCancels:     plain(reserveCancellations),
+	entity.KindEventLog:           eventLog,
+	entity.KindSiteExchangeError:  siteExchangeError,
+}
+
+// plain makes a template without details.
+func plain(build template) detailedTemplate {
+	return func(data json.RawMessage, limit int) (string, string, error) {
+		text, err := build(data, limit)
+		return text, "", err
+	}
 }
 
 // compose builds the text of a message that carries data instead of text. The
@@ -56,13 +76,16 @@ func compose(msg *entity.Message, topic string) (*entity.Message, error) {
 		subject = topic
 	}
 	limit := maxMessageLength - headerReserve - textLength(msg.Type) - textLength(subject)
-	text, err := build(msg.Data, limit)
+	text, details, err := build(msg.Data, limit)
 	if err != nil {
 		return nil, err
 	}
 	composed := *msg
 	composed.Text = text
 	composed.Payload = nil
+	if details = fitDetails(details, limit-textLength(text)-codeBlockReserve); details != "" {
+		composed.Payload = details
+	}
 	return &composed, nil
 }
 
@@ -228,6 +251,135 @@ func reserveCancellations(raw json.RawMessage, limit int) (string, error) {
 	return joinList(head+"\nДокументи:", lines, limit)
 }
 
+// fitDetails trims the details and cuts them to room UTF-16 code units; details
+// that would be left shorter than minDetailsLength are dropped.
+func fitDetails(details string, room int) string {
+	details = strings.TrimSpace(details)
+	if details == "" || textLength(details) <= room {
+		return details
+	}
+	if room < minDetailsLength {
+		return ""
+	}
+	var sb strings.Builder
+	used := 1 // the ellipsis
+	for _, r := range details {
+		n := len(utf16.Encode([]rune{r}))
+		if used+n > room {
+			break
+		}
+		sb.WriteRune(r)
+		used += n
+	}
+	return sb.String() + "…"
+}
+
+type eventLogData struct {
+	Date    string `json:"date"`
+	Level   string `json:"level"`
+	Event   string `json:"event"`
+	User    string `json:"user"`
+	Source  string `json:"source"`
+	Comment string `json:"comment"`
+	Repeats *struct {
+		Count int `json:"count"`
+		Hours int `json:"hours"`
+	} `json:"repeats"`
+}
+
+var eventLogLevels = map[string]string{
+	"error":   "Помилка",
+	"warning": "Попередження",
+}
+
+// eventLog reports an error or a warning of the 1C event log; the comment of the
+// record goes out as the details.
+func eventLog(raw json.RawMessage, _ int) (string, string, error) {
+	var data eventLogData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return "", "", dataError(err)
+	}
+	date, err := dateTimeValue("date", data.Date)
+	if err != nil {
+		return "", "", err
+	}
+	level, ok := eventLogLevels[data.Level]
+	if !ok {
+		return "", "", invalid("data.level must be error or warning")
+	}
+	event, err := requiredValue("event", data.Event)
+	if err != nil {
+		return "", "", err
+	}
+	lines := []string{date, "Рівень: " + level, "Подія: " + event}
+	if user := plainValue(data.User); user != "" {
+		lines = append(lines, "Користувач: "+user)
+	}
+	if source := plainValue(data.Source); source != "" {
+		lines = append(lines, "Об'єкт: "+source)
+	}
+	if data.Repeats != nil {
+		if data.Repeats.Count < 1 || data.Repeats.Hours < 1 {
+			return "", "", invalid("data.repeats.count and data.repeats.hours must be positive")
+		}
+		lines = append(lines, fmt.Sprintf("Повторюється: %d раз за %d год", data.Repeats.Count, data.Repeats.Hours))
+	}
+	return strings.Join(lines, "\n"), data.Comment, nil
+}
+
+type siteExchangeErrorData struct {
+	Site       string `json:"site"`
+	Driver     string `json:"driver"`
+	Action     string `json:"action"`
+	Code       string `json:"code"`
+	Operation  string `json:"operation"`
+	EventKey   string `json:"event_key"`
+	Target     string `json:"target"`
+	ExternalID string `json:"external_id"`
+	Details    string `json:"details"`
+}
+
+// siteExchangeError reports an ERROR or FATAL event of an exchange with a site;
+// the text of the error goes out as the details.
+func siteExchangeError(raw json.RawMessage, _ int) (string, string, error) {
+	var data siteExchangeErrorData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return "", "", dataError(err)
+	}
+	site, err := requiredValue("site", data.Site)
+	if err != nil {
+		return "", "", err
+	}
+	action, err := requiredValue("action", data.Action)
+	if err != nil {
+		return "", "", err
+	}
+	code, err := requiredValue("code", data.Code)
+	if err != nil {
+		return "", "", err
+	}
+	operation, err := requiredValue("operation", data.Operation)
+	if err != nil {
+		return "", "", err
+	}
+	head := fmt.Sprintf("Сайт: %s\nДія: %s, код: %s", site, action, code)
+	if driver := plainValue(data.Driver); driver != "" {
+		head = fmt.Sprintf("Сайт: %s (%s)\nДія: %s, код: %s", site, driver, action, code)
+	}
+	lines := []string{head}
+	if key := plainValue(data.EventKey); key != "" {
+		operation += " " + key
+	}
+	lines = append(lines, "Операція: "+operation)
+	if target := plainValue(data.Target); target != "" {
+		lines = append(lines, "Об'єкт: "+target)
+	}
+	if id := plainValue(data.ExternalID); id != "" {
+		lines = append(lines, "Зовнішній ID: "+id)
+	}
+	return strings.Join(lines, "\n"), data.Details, nil
+}
+
 // documentValues checks the number and the date of one document of a list.
 func documentValues(field, number, date string) (string, string, error) {
 	number, err := requiredValue(field+".number", number)
@@ -296,6 +448,18 @@ func dateValue(field, value string) (string, error) {
 		return "", invalid("data.%s must be a YYYY-MM-DD date", field)
 	}
 	return date.Format("02.01.2006"), nil
+}
+
+// dateTimeValue turns a YYYY-MM-DDTHH:MM:SS local time into the form people read.
+func dateTimeValue(field, value string) (string, error) {
+	if value == "" {
+		return "", invalid("data.%s is required", field)
+	}
+	moment, err := time.Parse("2006-01-02T15:04:05", value)
+	if err != nil {
+		return "", invalid("data.%s must be a YYYY-MM-DDTHH:MM:SS time", field)
+	}
+	return moment.Format("02.01.2006 15:04:05"), nil
 }
 
 func textLength(text string) int {
