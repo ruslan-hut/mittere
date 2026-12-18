@@ -181,3 +181,97 @@ func TestPublishWithoutKindIsUnchanged(t *testing.T) {
 		t.Errorf("sent %q", got)
 	}
 }
+
+func TestComposeTTNFiscalization(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want string
+	}{
+		{
+			name: "one invoice with a fiscal number",
+			data: `{"documents":[{"number":"0000032244","date":"2026-12-09","ttn":"20451551904850","fiscal_number":"4000123"}]}`,
+			want: "Фіскалізовано накладних: 1\n• № 0000032244 від 09.12.2026 — ТТН 20451551904850, ФН 4000123",
+		},
+		{
+			name: "several invoices, fiscal number is optional",
+			data: `{"documents":[{"number":"1","date":"2026-12-09","ttn":"204"},{"number":"2","date":"2026-12-10","ttn":"205","fiscal_number":" "}]}`,
+			want: "Фіскалізовано накладних: 2\n• № 1 від 09.12.2026 — ТТН 204\n• № 2 від 10.12.2026 — ТТН 205",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := compose(&entity.Message{Type: "t", Kind: entity.KindTTNFiscalization, Data: json.RawMessage(tt.data)}, "ops")
+			if err != nil {
+				t.Fatalf("compose() error = %v", err)
+			}
+			if got.Text != tt.want {
+				t.Errorf("text = %q, want %q", got.Text, tt.want)
+			}
+		})
+	}
+}
+
+func TestComposeReserveCancellations(t *testing.T) {
+	const docs = `"documents":[{"number":"0000001","date":"2026-12-09"},{"number":"0000002","date":"2026-12-10"}]`
+	const list = "Документи:\n• № 0000001 від 09.12.2026\n• № 0000002 від 10.12.2026"
+	tests := []struct {
+		name string
+		data string
+		want string
+	}{
+		{
+			name: "only cancelled",
+			data: `{` + docs + `}`,
+			want: "Контроль резервів: скасовано документів: 2\n" + list,
+		},
+		{
+			name: "with errors and skipped",
+			data: `{` + docs + `,"errors":1,"skipped":3}`,
+			want: "Контроль резервів: скасовано документів: 2\n" +
+				"Помилок скасування: 1 (подробиці в журналі реєстрації)\n" +
+				"Пропущено (у роботі на складі): 3\n" + list,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := compose(&entity.Message{Type: "t", Kind: entity.KindReserveCancels, Data: json.RawMessage(tt.data)}, "ops")
+			if err != nil {
+				t.Fatalf("compose() error = %v", err)
+			}
+			if got.Text != tt.want {
+				t.Errorf("text = %q, want %q", got.Text, tt.want)
+			}
+		})
+	}
+}
+
+func TestComposeListKindsRefuse(t *testing.T) {
+	tests := []struct {
+		name string
+		kind string
+		data string
+		want string
+	}{
+		{"fiscalization without documents", entity.KindTTNFiscalization, `{"documents":[]}`, "data.documents must not be empty"},
+		{"fiscalization without ttn", entity.KindTTNFiscalization, `{"documents":[{"number":"1","date":"2026-12-09"}]}`, "data.documents[0].ttn is required"},
+		{"fiscalization without number", entity.KindTTNFiscalization, `{"documents":[{"date":"2026-12-09","ttn":"1"}]}`, "data.documents[0].number is required"},
+		{"fiscalization date with time", entity.KindTTNFiscalization, `{"documents":[{"number":"1","date":"2026-12-09T00:00:00","ttn":"1"}]}`, "data.documents[0].date must be"},
+		{"reserves without documents", entity.KindReserveCancels, `{"documents":[],"errors":1}`, "data.documents must not be empty"},
+		{"reserves negative errors", entity.KindReserveCancels, `{"documents":[{"number":"1","date":"2026-12-09"}],"errors":-1}`, "data.errors must not be negative"},
+		{"reserves negative skipped", entity.KindReserveCancels, `{"documents":[{"number":"1","date":"2026-12-09"}],"skipped":-1}`, "data.skipped must not be negative"},
+		{"reserves errors is a string", entity.KindReserveCancels, `{"documents":[{"number":"1","date":"2026-12-09"}],"errors":"1"}`, "data.errors has a wrong type"},
+		{"reserves wrong date", entity.KindReserveCancels, `{"documents":[{"number":"1","date":"09.12.2026"}]}`, "data.documents[0].date must be"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := compose(&entity.Message{Type: "t", Kind: tt.kind, Data: json.RawMessage(tt.data)}, "ops")
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("compose() error = %v, want ErrInvalid", err)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want it to contain %q", err, tt.want)
+			}
+		})
+	}
+}

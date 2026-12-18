@@ -39,6 +39,8 @@ const (
 // Kinds of messages whose text the service builds from their data.
 const (
 	KindMarketingShipments = "marketing_shipments"
+	KindTTNFiscalization   = "ttn_fiscalization"
+	KindReserveCancels     = "reserve_cancellations"
 )
 
 // Message is an incoming publication request.

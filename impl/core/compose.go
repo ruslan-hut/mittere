@@ -29,6 +29,8 @@ type template func(data json.RawMessage, limit int) (string, error)
 
 var templates = map[string]template{
 	entity.KindMarketingShipments: marketingShipments,
+	entity.KindTTNFiscalization:   ttnFiscalization,
+	entity.KindReserveCancels:     reserveCancellations,
 }
 
 // compose builds the text of a message that carries data instead of text. The
@@ -141,6 +143,102 @@ func marketingShipments(raw json.RawMessage, limit int) (string, error) {
 		lines = append(lines, fmt.Sprintf("• № %s від %s — %s", number, date, status))
 	}
 	return joinList(head, lines, limit)
+}
+
+type ttnFiscalizationData struct {
+	Documents []struct {
+		Number       string `json:"number"`
+		Date         string `json:"date"`
+		TTN          string `json:"ttn"`
+		FiscalNumber string `json:"fiscal_number"`
+	} `json:"documents"`
+}
+
+// ttnFiscalization lists the invoices whose cash-on-delivery payments were
+// registered in the cash register during one run.
+func ttnFiscalization(raw json.RawMessage, limit int) (string, error) {
+	var data ttnFiscalizationData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return "", dataError(err)
+	}
+	if len(data.Documents) == 0 {
+		return "", invalid("data.documents must not be empty")
+	}
+	lines := make([]string, 0, len(data.Documents))
+	for i, document := range data.Documents {
+		field := fmt.Sprintf("documents[%d]", i)
+		number, date, err := documentValues(field, document.Number, document.Date)
+		if err != nil {
+			return "", err
+		}
+		ttn, err := requiredValue(field+".ttn", document.TTN)
+		if err != nil {
+			return "", err
+		}
+		line := fmt.Sprintf("• № %s від %s — ТТН %s", number, date, ttn)
+		if fn := plainValue(document.FiscalNumber); fn != "" {
+			line += ", ФН " + fn
+		}
+		lines = append(lines, line)
+	}
+	return joinList(fmt.Sprintf("Фіскалізовано накладних: %d", len(lines)), lines, limit)
+}
+
+type reserveCancellationsData struct {
+	Documents []struct {
+		Number string `json:"number"`
+		Date   string `json:"date"`
+	} `json:"documents"`
+	Errors  int `json:"errors"`
+	Skipped int `json:"skipped"`
+}
+
+// reserveCancellations reports the reserves whose term ran out and whose
+// posting was cancelled during one run, with the counts of the failed and the
+// skipped ones.
+func reserveCancellations(raw json.RawMessage, limit int) (string, error) {
+	var data reserveCancellationsData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return "", dataError(err)
+	}
+	if len(data.Documents) == 0 {
+		return "", invalid("data.documents must not be empty")
+	}
+	if data.Errors < 0 {
+		return "", invalid("data.errors must not be negative")
+	}
+	if data.Skipped < 0 {
+		return "", invalid("data.skipped must not be negative")
+	}
+	lines := make([]string, 0, len(data.Documents))
+	for i, document := range data.Documents {
+		number, date, err := documentValues(fmt.Sprintf("documents[%d]", i), document.Number, document.Date)
+		if err != nil {
+			return "", err
+		}
+		lines = append(lines, fmt.Sprintf("• № %s від %s", number, date))
+	}
+	head := fmt.Sprintf("Контроль резервів: скасовано документів: %d", len(lines))
+	if data.Errors > 0 {
+		head += fmt.Sprintf("\nПомилок скасування: %d (подробиці в журналі реєстрації)", data.Errors)
+	}
+	if data.Skipped > 0 {
+		head += fmt.Sprintf("\nПропущено (у роботі на складі): %d", data.Skipped)
+	}
+	return joinList(head+"\nДокументи:", lines, limit)
+}
+
+// documentValues checks the number and the date of one document of a list.
+func documentValues(field, number, date string) (string, string, error) {
+	number, err := requiredValue(field+".number", number)
+	if err != nil {
+		return "", "", err
+	}
+	date, err = dateValue(field+".date", date)
+	if err != nil {
+		return "", "", err
+	}
+	return number, date, nil
 }
 
 // joinList puts the lines under the head, replacing those that do not fit into
