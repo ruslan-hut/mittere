@@ -43,6 +43,10 @@ const (
 	KindReserveCancels     = "reserve_cancellations"
 	KindEventLog           = "event_log"
 	KindSiteExchangeError  = "site_exchange_error"
+	KindTechLogDaily       = "techlog_daily"
+	KindTechLogAlert       = "techlog_alert"
+	KindDailySummary       = "daily_summary"
+	KindMetricsSummary     = "metrics_summary"
 )
 
 // Message is an incoming publication request.

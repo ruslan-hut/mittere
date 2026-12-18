@@ -43,6 +43,10 @@ var templates = map[string]detailedTemplate{
 	entity.KindReserveCancels:     plain(reserveCancellations),
 	entity.KindEventLog:           eventLog,
 	entity.KindSiteExchangeError:  siteExchangeError,
+	entity.KindTechLogDaily:       plain(techLogDaily),
+	entity.KindTechLogAlert:       plain(techLogAlert),
+	entity.KindDailySummary:       plain(dailySummary),
+	entity.KindMetricsSummary:     metricsSummary,
 }
 
 // plain makes a template without details.
